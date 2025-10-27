@@ -9,6 +9,8 @@ use anyhow::{anyhow, Error};
 use async_stream::try_stream;
 use chrono;
 use futures::Stream;
+use once_cell::sync::Lazy;
+use regex::Regex;
 use rmcp::model::{
     object, AnnotateAble, CallToolRequestParam, Content, ErrorCode, ErrorData, RawContent,
     ResourceContents, Role, Tool,
@@ -280,6 +282,115 @@ pub fn format_tools(tools: &[Tool]) -> anyhow::Result<Vec<Value>> {
     Ok(result)
 }
 
+// Static regex patterns for XML tool call parsing
+static THINK_PATTERN: Lazy<Regex> = Lazy::new(|| Regex::new(r"<think>[\s\S]*?</think>").unwrap());
+static TOOL_CALL_PATTERN: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"<tool_call>([\s\S]*?)</tool_call>").unwrap());
+
+#[derive(Debug)]
+struct XmlToolCall {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+/// Parse XML-style tool calls (used by Qwen and similar models)
+/// Returns a tuple of (cleaned_text, parsed_tool_calls)
+fn parse_xml_tool_calls(text: &str) -> (String, Vec<XmlToolCall>) {
+    let mut tool_calls = Vec::new();
+    let mut cleaned_text = text.to_string();
+    let mut next_id = 1;
+
+    // Remove <think> blocks from the text
+    cleaned_text = THINK_PATTERN.replace_all(&cleaned_text, "").to_string();
+
+    // Parse <tool_call> tags
+    for cap in TOOL_CALL_PATTERN.captures_iter(text) {
+        if let Some(inner_content) = cap.get(1) {
+            let content = inner_content.as_str().trim();
+
+            // Try to parse the JSON inside the tool_call tag
+            if let Ok(json_value) = serde_json::from_str::<Value>(content) {
+                let name = json_value
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+
+                let arguments = json_value
+                    .get("arguments")
+                    .map(|v| serde_json::to_string(v).unwrap_or_else(|_| "{}".to_string()))
+                    .unwrap_or_else(|| "{}".to_string());
+
+                if !name.is_empty() {
+                    tool_calls.push(XmlToolCall {
+                        id: format!("xml_tool_call_{}", next_id),
+                        name,
+                        arguments,
+                    });
+                    next_id += 1;
+                }
+            }
+        }
+    }
+
+    // Remove all <tool_call> tags from the cleaned text
+    cleaned_text = TOOL_CALL_PATTERN.replace_all(&cleaned_text, "").to_string();
+
+    // Trim excessive whitespace
+    cleaned_text = cleaned_text.trim().to_string();
+
+    (cleaned_text, tool_calls)
+}
+
+/// Process XML tool calls and add them to the content vector
+fn process_xml_tool_calls(text_str: &str, content: &mut Vec<MessageContent>) {
+    let (cleaned_text, xml_tool_calls) = parse_xml_tool_calls(text_str);
+
+    // Add cleaned text (if any remains after removing XML tags)
+    if !cleaned_text.is_empty() {
+        content.push(MessageContent::text(&cleaned_text));
+    }
+
+    // Process XML tool calls
+    for xml_tool_call in xml_tool_calls {
+        if !is_valid_function_name(&xml_tool_call.name) {
+            let error = ErrorData {
+                code: ErrorCode::INVALID_REQUEST,
+                message: Cow::from(format!(
+                    "The provided function name '{}' had invalid characters, it must match this regex [a-zA-Z0-9_-]+",
+                    xml_tool_call.name
+                )),
+                data: None,
+            };
+            content.push(MessageContent::tool_request(xml_tool_call.id, Err(error)));
+        } else {
+            match safely_parse_json(&xml_tool_call.arguments) {
+                Ok(params) => {
+                    content.push(MessageContent::tool_request(
+                        xml_tool_call.id,
+                        Ok(CallToolRequestParam {
+                            name: xml_tool_call.name.into(),
+                            arguments: Some(object(params)),
+                        }),
+                    ));
+                }
+                Err(e) => {
+                    let error = ErrorData {
+                        code: ErrorCode::INVALID_PARAMS,
+                        message: Cow::from(format!(
+                            "Could not interpret tool use parameters for id {}: {}. Raw arguments: '{}'",
+                            xml_tool_call.id, e, xml_tool_call.arguments
+                        )),
+                        data: None,
+                    };
+                    content.push(MessageContent::tool_request(xml_tool_call.id, Err(error)));
+                }
+            }
+        }
+    }
+}
+
 /// Convert OpenAI's API response to internal Message format
 pub fn response_to_message(response: &Value) -> anyhow::Result<Message> {
     let Some(original) = response
@@ -296,36 +407,47 @@ pub fn response_to_message(response: &Value) -> anyhow::Result<Message> {
 
     let mut content = Vec::new();
 
+    // Check for XML-style tool calls (e.g., from Qwen models)
+    let mut has_xml_tool_calls = false;
     if let Some(text) = original.get("content") {
         if let Some(text_str) = text.as_str() {
-            content.push(MessageContent::text(text_str));
+            // Check if the text contains XML tool call tags
+            if text_str.contains("<tool_call>") {
+                has_xml_tool_calls = true;
+                process_xml_tool_calls(text_str, &mut content);
+            } else {
+                // No XML tool calls, just add the text as-is
+                content.push(MessageContent::text(text_str));
+            }
         }
     }
 
-    if let Some(tool_calls) = original.get("tool_calls") {
-        if let Some(tool_calls_array) = tool_calls.as_array() {
-            for tool_call in tool_calls_array {
-                let id = tool_call["id"].as_str().unwrap_or_default().to_string();
-                let function_name = tool_call["function"]["name"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_string();
+    // Process standard OpenAI-format tool calls (if no XML tool calls were found)
+    if !has_xml_tool_calls {
+        if let Some(tool_calls) = original.get("tool_calls") {
+            if let Some(tool_calls_array) = tool_calls.as_array() {
+                for tool_call in tool_calls_array {
+                    let id = tool_call["id"].as_str().unwrap_or_default().to_string();
+                    let function_name = tool_call["function"]["name"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string();
 
-                // Get the raw arguments string from the LLM.
-                let arguments_str = tool_call["function"]["arguments"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_string();
+                    // Get the raw arguments string from the LLM.
+                    let arguments_str = tool_call["function"]["arguments"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string();
 
-                // If arguments_str is empty, default to an empty JSON object string.
-                let arguments_str = if arguments_str.is_empty() {
-                    "{}".to_string()
-                } else {
-                    arguments_str
-                };
+                    // If arguments_str is empty, default to an empty JSON object string.
+                    let arguments_str = if arguments_str.is_empty() {
+                        "{}".to_string()
+                    } else {
+                        arguments_str
+                    };
 
-                if !is_valid_function_name(&function_name) {
-                    let error = ErrorData {
+                    if !is_valid_function_name(&function_name) {
+                        let error = ErrorData {
                         code: ErrorCode::INVALID_REQUEST,
                         message: Cow::from(format!(
                             "The provided function name '{}' had invalid characters, it must match this regex [a-zA-Z0-9_-]+",
@@ -333,20 +455,20 @@ pub fn response_to_message(response: &Value) -> anyhow::Result<Message> {
                         )),
                         data: None,
                     };
-                    content.push(MessageContent::tool_request(id, Err(error)));
-                } else {
-                    match safely_parse_json(&arguments_str) {
-                        Ok(params) => {
-                            content.push(MessageContent::tool_request(
-                                id,
-                                Ok(CallToolRequestParam {
-                                    name: function_name.into(),
-                                    arguments: Some(object(params)),
-                                }),
-                            ));
-                        }
-                        Err(e) => {
-                            let error = ErrorData {
+                        content.push(MessageContent::tool_request(id, Err(error)));
+                    } else {
+                        match safely_parse_json(&arguments_str) {
+                            Ok(params) => {
+                                content.push(MessageContent::tool_request(
+                                    id,
+                                    Ok(CallToolRequestParam {
+                                        name: function_name.into(),
+                                        arguments: Some(object(params)),
+                                    }),
+                                ));
+                            }
+                            Err(e) => {
+                                let error = ErrorData {
                                 code: ErrorCode::INVALID_PARAMS,
                                 message: Cow::from(format!(
                                     "Could not interpret tool use parameters for id {}: {}. Raw arguments: '{}'",
@@ -354,7 +476,8 @@ pub fn response_to_message(response: &Value) -> anyhow::Result<Message> {
                                 )),
                                 data: None,
                             };
-                            content.push(MessageContent::tool_request(id, Err(error)));
+                                content.push(MessageContent::tool_request(id, Err(error)));
+                            }
                         }
                     }
                 }
@@ -583,13 +706,20 @@ where
                 )
             } else if chunk.choices[0].delta.content.is_some() {
                 let text = chunk.choices[0].delta.content.as_ref().unwrap();
+
+                // Check if the content contains XML tool calls
+                let mut contents = Vec::new();
+                if text.contains("<tool_call>") {
+                    process_xml_tool_calls(text, &mut contents);
+                } else {
+                    contents.push(MessageContent::text(text));
+                }
+
                 let mut msg = Message::new(
                     Role::Assistant,
                     chrono::Utc::now().timestamp(),
-                    vec![MessageContent::text(text)],
-                );
-
-                // Add ID if present
+                    contents,
+                );                // Add ID if present
                 if let Some(id) = chunk.id {
                     msg = msg.with_id(id);
                 }
